@@ -70,7 +70,17 @@ pipeline {
             stages {
               stage("Checkout") {
                 steps {
-                  checkout scm
+                  // The repo uses Git LFS and has a submodule (Assets/Scripts/Serialization),
+                  // which a plain checkout leaves as LFS pointers / an empty folder.
+                  checkout([
+                    $class: 'GitSCM',
+                    branches: scm.branches,
+                    userRemoteConfigs: scm.userRemoteConfigs,
+                    extensions: scm.extensions + [
+                      [$class: 'GitLFSPull'],
+                      [$class: 'SubmoduleOption', disableSubmodules: false, recursiveSubmodules: true, parentCredentials: true, trackingSubmodules: false]
+                    ]
+                  ])
                 }
               }
               stage("Build") {
