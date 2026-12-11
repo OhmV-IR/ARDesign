@@ -1,24 +1,70 @@
-// Jenkinsfile template for Unity 2017.4.40f1 (no Build Profiles).
+// Jenkinsfile template for Unity projects that must build on the Windows agent (no Build Profiles).
+// Use it for projects the Linux agent can't build, for example ones that use the Vuforia built
+// into Unity 2017.2 to 2019.2, Wwise, or UWP (HoloLens), which only a Windows editor can
+// build. Everything else should use the Linux templates.
 // Builds the scenes enabled in File > Build Settings for each TARGET with
 // Assets/Editor/CommandLineBuild.cs. See "Configuring a Legacy Unity Build Pipeline.docx".
 //
-// Unity 2017.4 notes:
-// - Standalone players (Linux64, Win64) build with Mono only. IL2CPP is not available
-//   for standalone targets in this version; the editor script switches to Mono if needed.
-// - BuildPipeline.BuildPlayer returns a string here, not a BuildReport. The editor
+// Windows agent notes:
+// - Editors are at C:/Unity/Hub/Editor/<version>/Editor/Unity.exe. The version must be in
+//   UNITY_INSTALLS in windows/Dockerfile of jenkins-images, with the modules your targets need.
+//   Win64 (Mono) needs no module; IL2CPP needs windows-il2cpp from Unity 2019 on.
+// - Win64 IL2CPP compiles with the Visual Studio Build Tools in the image. Unity versions older
+//   than the Build Tools may not find them; switch the project to Mono if IL2CPP fails.
+// - Unity writes its log to a file on Windows, so the Build step prints that file as it grows.
+//
+// ARDesign: a HoloLens app (HoloToolkit, Windows Mixed Reality on UWP with the .NET scripting
+// backend), so it builds the UWP Visual Studio solution. The Windows agent needs:
+// - In UNITY_INSTALLS, the UWP module for 2017.4.40f1 with the .NET scripting backend, and
+//   the Vuforia module (see below). As best I can tell the line is
+//     2017.4.40f1:6e14067f8a9a:metro,vuforia-ar
+//   but check both module ids against the image ('uwp-.net' is the id in newer editors).
+// - The Windows 10 SDK and the Visual Studio "Universal Windows Platform development" workload.
+// The agent image doesn't have these yet (its vuforia-ar module is only for 2018.2), so the
+// WindowsStoreApps cell fails until jenkins-images adds them.
+// - This project's Vuforia scripts (Assets/Vuforia, Assets/Scripts/VuMarkHandler.cs) use the
+//   Vuforia that ships with the editor, so they only compile when the vuforia-ar module is
+//   installed. Vuforia itself stays off in XR Settings.
+// - BuildPipeline.BuildPlayer returns a string in 2017.4, not a BuildReport. The editor
 //   script handles this; harmless errors logged under -nographics do not fail the build.
-// - Agent image modules (UNITY_INSTALLS): 2017.4.40f1:6e14067f8a9a:windows-mono,webgl
-// - This project's Vuforia scripts (Assets/Vuforia, Assets/Scripts/VuMarkHandler.cs) need the
-//   Vuforia module, which the agent does not have, so they only compile when
-//   VUFORIA_ENABLED is set in Scripting Define Symbols. Leave it unset in CI builds.
+// - The repo uses Git LFS and a submodule, so the agent needs git-lfs.
 def buildDir(String target, String buildType) {
   def projectPrefix = (env.PROJECT_DIR == '.') ? '' : "${env.PROJECT_DIR}/"
   return "${projectPrefix}Builds/${target}/${buildType}"
 }
 
+// Unity writes its command line, sign-in included, into its log file. Jenkins hides the
+// credentials in the console but not in archived files, so replace them with **** before the
+// log is archived. If that fails, the log is deleted rather than archived with the sign-in.
+def redactUnityLog(String logFile) {
+  withCredentials([
+    string(credentialsId: 'unity_license_serial', variable: 'UNITY_LICENSE_SERIAL'),
+    usernamePassword(credentialsId: 'unity_license_user', usernameVariable: 'UNITY_USER', passwordVariable: 'UNITY_PASSWORD')
+  ]) {
+    withEnv(["UNITY_LOG=${logFile}"]) {
+      powershell '''
+        $log = Join-Path $env:WORKSPACE $env:UNITY_LOG
+        if (-not (Test-Path $log)) { exit 0 }
+        try {
+          $text = [System.IO.File]::ReadAllText($log)
+          foreach ($secret in @($env:UNITY_PASSWORD, $env:UNITY_LICENSE_SERIAL, $env:UNITY_USER)) {
+            if ($secret) { $text = $text.Replace($secret, '****') }
+          }
+          [System.IO.File]::WriteAllText($log, $text)
+        } catch {
+          Remove-Item -Force -ErrorAction SilentlyContinue $log
+          Write-Host "Could not remove the Unity sign-in from $($env:UNITY_LOG), so it was deleted instead of archived."
+        }
+      '''
+    }
+  }
+}
+
 pipeline {
   agent none
   environment {
+    // Unity version of the project (ProjectSettings/ProjectVersion.txt)
+    UNITY_VERSION = '2017.4.40f1'
     // Folder of the Unity project (the one with Assets and ProjectSettings),
     // relative to the repository root. '.' when the project is at the root.
     PROJECT_DIR = '.'
@@ -40,9 +86,12 @@ pipeline {
       matrix {
         axes {
           axis {
-            // Unity -buildTarget names. Remove the platforms this project doesn't ship.
+            // Unity -buildTarget names.
+            // This is a HoloLens app, so it builds the UWP (WindowsStoreApps) Visual Studio solution.
+            // The cell needs the UWP module, the Windows 10 SDK and the Visual Studio UWP workload
+            // on the agent, which the agent image doesn't have yet (see the header).
             name 'TARGET'
-            values 'Linux64', 'Win64', 'WebGL'
+            values 'WindowsStoreApps'
           }
           axis {
             // Add 'Development' to also build development players
@@ -51,7 +100,7 @@ pipeline {
           }
           axis {
             name 'OS'
-            values 'linux'
+            values 'windows'
           }
         }
         // No agent at the matrix level: a matrix cell doesn't claim an
@@ -85,49 +134,89 @@ pipeline {
               }
               stage("Build") {
                 steps {
-                  // Start from an empty output folder so files from earlier
-                  // builds can't end up archived.
-                  sh "rm -f 'build-${TARGET}_${BUILD_TYPE}.log'"
-                  sh "rm -rf '${buildDir(TARGET, BUILD_TYPE)}'"
+                  // Fail a build that hangs (for example Unity waiting on a dialog or the license
+                  // server) after 60 minutes, so it gives back the license lock and the agent.
+                  // The timeout is here rather than in this stage's options so the time spent
+                  // waiting for the lock doesn't count.
+                  timeout(time: 60, unit: 'MINUTES') {
+                    // Start from an empty output folder so files from earlier
+                    // builds can't end up archived.
+                    powershell "Remove-Item -Force -ErrorAction SilentlyContinue 'build-${TARGET}_${BUILD_TYPE}.log'"
+                    powershell "Remove-Item -Recurse -Force -ErrorAction SilentlyContinue '${buildDir(TARGET, BUILD_TYPE)}'"
 
-                  withCredentials([
-                    string(
-                      credentialsId: 'unity_license_serial',
-                      variable: 'UNITY_LICENSE_SERIAL'
-                    ),
-                    usernamePassword(
-                      credentialsId: 'unity_license_user',
-                      usernameVariable: 'UNITY_USER',
-                      passwordVariable: 'UNITY_PASSWORD'
-                    )
-                  ]) {
-                    // Output Unity logs to standard output (/dev/stdout) and pipe to file via tee.
-                    // Runs under bash with pipefail so the step fails when Unity fails,
-                    // instead of reporting tee's (always successful) exit code.
-                    // -projectPath must be absolute: Unity 2017 rejects "-projectPath .".
-                    sh '''#!/bin/bash
-                      set -eo pipefail
-                      DEV_FLAG=""
-                      if [ "$BUILD_TYPE" = "Development" ]; then DEV_FLAG="-devBuild"; fi
-                      xvfb-run --auto-servernum --server-args='-screen 0 1024x768x24' dbus-launch \
-                      ~/Unity/Hub/Editor/2017.4.40f1/Editor/Unity \
-                      -username "$UNITY_USER" \
-                      -password "$UNITY_PASSWORD" \
-                      -serial "$UNITY_LICENSE_SERIAL" \
-                      -batchmode \
-                      -nographics \
-                      -quit \
-                      -projectPath "$PWD/$PROJECT_DIR" \
-                      $DEV_FLAG \
-                      -buildTarget "$TARGET" \
-                      -buildType "$BUILD_TYPE" \
-                      -executeMethod CommandLineBuild.Build \
-                      -logFile /dev/stdout | tee "build-${TARGET}_${BUILD_TYPE}.log"
-                    '''
+                    withCredentials([
+                      string(
+                        credentialsId: 'unity_license_serial',
+                        variable: 'UNITY_LICENSE_SERIAL'
+                      ),
+                      usernamePassword(
+                        credentialsId: 'unity_license_user',
+                        usernameVariable: 'UNITY_USER',
+                        passwordVariable: 'UNITY_PASSWORD'
+                      )
+                    ]) {
+                      powershell '''
+                      $ErrorActionPreference = 'Stop'
+                      $unity = "C:/Unity/Hub/Editor/$env:UNITY_VERSION/Editor/Unity.exe"
+                      if (-not (Test-Path $unity)) {
+                        throw "Unity $env:UNITY_VERSION is not installed on this agent. Ask an admin to add it to the Windows worker image."
+                      }
+                      $log = Join-Path $env:WORKSPACE "build-$($env:TARGET)_$($env:BUILD_TYPE).log"
+                      # -projectPath must be absolute: Unity 2017 rejects "-projectPath .".
+                      $project = (Resolve-Path (Join-Path $env:WORKSPACE $env:PROJECT_DIR)).Path
+
+                      $unityArgs = @(
+                        '-username', $env:UNITY_USER,
+                        '-password', $env:UNITY_PASSWORD,
+                        '-serial', $env:UNITY_LICENSE_SERIAL,
+                        '-batchmode',
+                        '-nographics',
+                        '-quit',
+                        '-projectPath', $project,
+                        '-buildTarget', $env:TARGET,
+                        '-buildType', $env:BUILD_TYPE,
+                        '-executeMethod', 'CommandLineBuild.Build',
+                        '-logFile', $log
+                      )
+                      if ($env:BUILD_TYPE -eq 'Development') { $unityArgs += '-devBuild' }
+                      # Quote each argument for the Windows command line, so passwords and
+                      # paths with spaces or quotes reach Unity unchanged.
+                      $argLine = ($unityArgs | ForEach-Object {
+                        '"' + (($_ -replace '(\\\\*)"', '$1$1\\"') -replace '(\\\\+)$', '$1$1') + '"'
+                      }) -join ' '
+
+                      $psi = New-Object System.Diagnostics.ProcessStartInfo
+                      $psi.FileName = $unity
+                      $psi.Arguments = $argLine
+                      $psi.UseShellExecute = $false
+                      $p = [System.Diagnostics.Process]::Start($psi)
+
+                      # Print the Unity log to the console as it grows, until Unity exits.
+                      $pos = 0
+                      while ($true) {
+                        $exited = $p.HasExited
+                        if (Test-Path $log) {
+                          $fs = [System.IO.File]::Open($log, 'Open', 'Read', 'ReadWrite')
+                          try {
+                            [void]$fs.Seek($pos, 'Begin')
+                            $text = (New-Object System.IO.StreamReader($fs)).ReadToEnd()
+                            $pos = $fs.Position
+                          } finally {
+                            $fs.Dispose()
+                          }
+                          if ($text) { Write-Host -NoNewline $text }
+                        }
+                        if ($exited) { break }
+                        Start-Sleep -Seconds 2
+                      }
+                      exit $p.ExitCode
+                      '''
+                    }
                   }
                 }
                 post {
                   always {
+                    redactUnityLog("build-${TARGET}_${BUILD_TYPE}.log")
                     archiveArtifacts artifacts: "build-${TARGET}_${BUILD_TYPE}.log", allowEmptyArchive: true, fingerprint: true
                   }
                 }
